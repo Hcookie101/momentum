@@ -376,6 +376,88 @@ test.describe("6 · Focus timer and stats", () => {
 
     expect(errors, `console errors: ${errors.join(" | ")}`).toHaveLength(0);
   });
+
+  test("6.5 · manually log a rated focus session with its goal", async ({ page }) => {
+    await signIn(page);
+    const { client, userId } = await createOnboardingClient();
+    let goalId: string | null = null;
+
+    try {
+      const { data: goal, error: goalError } = await client
+        .from("goals")
+        .insert({
+          title: `E2E manual focus goal ${UNIQUE}`,
+          start_date: "2026-01-01",
+          target_date: "2099-12-31",
+          user_id: userId,
+        })
+        .select("id")
+        .single();
+      if (goalError) throw goalError;
+      goalId = goal.id;
+
+      await page.goto("/journal");
+      await expect(
+        page.getByRole("heading", { name: "Log a focus session" }),
+      ).toBeVisible();
+      await expect(page.getByRole("option", { name: `E2E manual focus goal ${UNIQUE}` }))
+        .toBeAttached();
+
+      const startInput = page.getByLabel("Date and start time");
+      const startValue = await page.evaluate(() => {
+        const start = new Date(Date.now() - 60 * 60_000);
+        return new Date(start.getTime() - start.getTimezoneOffset() * 60_000)
+          .toISOString()
+          .slice(0, 16);
+      });
+      await startInput.fill(startValue);
+      const durationMinutes = 37;
+      const expectedTimes = await page.evaluate(
+        ({ value, duration }) => {
+          const start = new Date(value);
+          return {
+            start: start.toISOString(),
+            end: new Date(start.getTime() + duration * 60_000).toISOString(),
+          };
+        },
+        { value: startValue, duration: durationMinutes },
+      );
+      await page.getByLabel("Duration (minutes)").fill(String(durationMinutes));
+      await page.getByLabel("Goal (optional)").selectOption(goalId);
+      await page.getByRole("button", { name: "Focus score 8 out of 10" }).click();
+      await page.getByRole("button", { name: "Save focus session" }).click();
+      await expect(page.getByRole("status")).toContainText(
+        "Focus session saved and added to your stats.",
+      );
+
+      const { data: session, error: sessionError } = await client
+        .from("focus_sessions")
+        .select("start_time, end_time, focus_score, goal_id")
+        .eq("user_id", userId)
+        .eq("goal_id", goalId)
+        .eq("start_time", expectedTimes.start)
+        .single();
+      if (sessionError) throw sessionError;
+      expect(Date.parse(session.start_time)).toBe(Date.parse(expectedTimes.start));
+      expect(Date.parse(session.end_time ?? "")).toBe(Date.parse(expectedTimes.end));
+      expect(session.focus_score).toBe(8);
+      expect(session.goal_id).toBe(goalId);
+    } finally {
+      if (goalId) {
+        const { error: sessionCleanupError } = await client
+          .from("focus_sessions")
+          .delete()
+          .eq("goal_id", goalId);
+        if (sessionCleanupError) throw sessionCleanupError;
+
+        const { error: goalCleanupError } = await client
+          .from("goals")
+          .delete()
+          .eq("id", goalId);
+        if (goalCleanupError) throw goalCleanupError;
+      }
+    }
+  });
 });
 
 

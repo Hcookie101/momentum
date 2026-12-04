@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { createClient } from "@/supabase/client";
+import { Tables } from "@/supabase/types";
 
 type JournalEntry = {
   id: string;
@@ -8,6 +10,8 @@ type JournalEntry = {
   content: string;
   createdAt: string;
 };
+
+type GoalOption = Pick<Tables<"goals">, "id" | "title">;
 
 const LEGACY_STORAGE_KEY = "momentum-journal-entries";
 const DATABASE_NAME = "momentum-journal";
@@ -431,6 +435,7 @@ function JournalEntryDialog({
 }
 
 export default function JournalPage() {
+  const [supabase] = useState(() => createClient());
   const snapshot = useSyncExternalStore(
     subscribeToJournal,
     getSnapshot,
@@ -448,6 +453,50 @@ export default function JournalPage() {
   const [importing, setImporting] = useState(false);
   const importFileRef = useRef<HTMLInputElement>(null);
   const error = writeError ?? storageError;
+  const [goalOptions, setGoalOptions] = useState<GoalOption[]>([]);
+  const [goalsLoading, setGoalsLoading] = useState(true);
+  const [goalsError, setGoalsError] = useState(false);
+  const [goalLoadAttempt, setGoalLoadAttempt] = useState(0);
+  const [sessionStart, setSessionStart] = useState("");
+  const [sessionDuration, setSessionDuration] = useState("25");
+  const [sessionGoalId, setSessionGoalId] = useState("");
+  const [sessionFocusScore, setSessionFocusScore] = useState<number | null>(null);
+  const [sessionSaving, setSessionSaving] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadGoals() {
+      setGoalsLoading(true);
+      setGoalsError(false);
+      const { data, error: loadError } = await supabase
+        .from("goals")
+        .select("id, title")
+        .order("target_date", { ascending: true });
+
+      if (cancelled) return;
+      if (loadError) {
+        console.error("Failed to load goals for a manual focus session:", loadError);
+        setGoalsError(true);
+      } else {
+        setGoalOptions(data ?? []);
+      }
+      setGoalsLoading(false);
+    }
+
+    void loadGoals().catch((loadError: unknown) => {
+      if (cancelled) return;
+      console.error("Failed to load goals for a manual focus session:", loadError);
+      setGoalsError(true);
+      setGoalsLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [goalLoadAttempt, supabase]);
 
   async function saveEntry(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -480,6 +529,78 @@ export default function JournalPage() {
       setNotice(null);
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function saveFocusSession(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (sessionSaving || goalsLoading || goalsError) return;
+
+    if (sessionFocusScore === null) {
+      setSessionError("Choose a focus score from 0 to 10.");
+      setSessionNotice(null);
+      return;
+    }
+
+    const startTime = new Date(sessionStart);
+    const durationMinutes = Number(sessionDuration);
+    if (
+      !sessionStart ||
+      Number.isNaN(startTime.getTime()) ||
+      !Number.isInteger(durationMinutes) ||
+      durationMinutes < 1 ||
+      durationMinutes > 1440
+    ) {
+      setSessionError("Enter a valid start time and a duration from 1 to 1,440 minutes.");
+      setSessionNotice(null);
+      return;
+    }
+
+    const endTime = new Date(startTime.getTime() + durationMinutes * 60_000);
+    if (startTime.getTime() > Date.now() || endTime.getTime() > Date.now()) {
+      setSessionError("A focus session must have ended already. Choose an earlier time.");
+      setSessionNotice(null);
+      return;
+    }
+    if (sessionGoalId && !goalOptions.some((goal) => goal.id === sessionGoalId)) {
+      setSessionError("That goal is no longer available. Choose another goal and try again.");
+      setSessionNotice(null);
+      return;
+    }
+
+    setSessionSaving(true);
+    setSessionError(null);
+    setSessionNotice(null);
+    try {
+      const {
+        data: { user },
+        error: authError,
+      } = await supabase.auth.getUser();
+      if (authError) throw authError;
+      if (!user) {
+        setSessionError("You're signed out — log back in and try again.");
+        return;
+      }
+
+      const { error: insertError } = await supabase.from("focus_sessions").insert({
+        start_time: startTime.toISOString(),
+        end_time: endTime.toISOString(),
+        focus_score: sessionFocusScore,
+        goal_id: sessionGoalId || null,
+        user_id: user.id,
+      });
+      if (insertError) throw insertError;
+
+      setSessionStart("");
+      setSessionDuration("25");
+      setSessionGoalId("");
+      setSessionFocusScore(null);
+      setSessionNotice("Focus session saved and added to your stats.");
+    } catch (saveError) {
+      console.error("Failed to save manual focus session:", saveError);
+      setSessionError("Couldn't save this focus session. Please try again.");
+    } finally {
+      setSessionSaving(false);
     }
   }
 
@@ -606,6 +727,172 @@ export default function JournalPage() {
             )}
           </div>
         )}
+        <section
+          aria-labelledby="manual-focus-heading"
+          className="mb-4 rounded-xl border border-[#b8b5ae] bg-[#EFECE5] p-4 sm:p-6"
+        >
+          <div className="mb-4 flex items-start justify-between gap-3">
+            <div>
+              <h2
+                id="manual-focus-heading"
+                className="font-serif text-[19px] font-medium text-[#1D2525]"
+              >
+                Log a focus session
+              </h2>
+              <p className="mt-0.5 text-[13px] text-[#6b6963]">
+                Add a session you completed away from the timer. It will appear in your stats.
+              </p>
+            </div>
+            <span aria-hidden="true" className="text-[22px] text-[#16759b]">
+              ◷
+            </span>
+          </div>
+
+          <form onSubmit={saveFocusSession}>
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-[1fr_0.65fr_1.2fr]">
+              <div>
+                <label
+                  htmlFor="focus-session-start"
+                  className="mb-1.5 block text-[13px] font-medium text-[#1D2525]"
+                >
+                  Date and start time
+                </label>
+                <input
+                  id="focus-session-start"
+                  type="datetime-local"
+                  value={sessionStart}
+                  onChange={(event) => {
+                    setSessionStart(event.target.value);
+                    setSessionError(null);
+                    setSessionNotice(null);
+                  }}
+                  required
+                  className="w-full rounded-lg border border-[#b8b5ae] bg-[#F8F6F1] px-3 py-2.5 text-[14px] text-[#1D2525] outline-none focus:border-[#16759b] focus:ring-2 focus:ring-[#16759b]/15"
+                />
+                <p className="mt-1 text-[12px] text-[#8a8780]">Shown in your local time.</p>
+              </div>
+              <div>
+                <label
+                  htmlFor="focus-session-duration"
+                  className="mb-1.5 block text-[13px] font-medium text-[#1D2525]"
+                >
+                  Duration (minutes)
+                </label>
+                <input
+                  id="focus-session-duration"
+                  type="number"
+                  min="1"
+                  max="1440"
+                  step="1"
+                  inputMode="numeric"
+                  value={sessionDuration}
+                  onChange={(event) => {
+                    setSessionDuration(event.target.value);
+                    setSessionError(null);
+                    setSessionNotice(null);
+                  }}
+                  required
+                  className="w-full rounded-lg border border-[#b8b5ae] bg-[#F8F6F1] px-3 py-2.5 text-[14px] text-[#1D2525] outline-none focus:border-[#16759b] focus:ring-2 focus:ring-[#16759b]/15"
+                />
+                <p className="mt-1 text-[12px] text-[#8a8780]">1 to 1,440 minutes.</p>
+              </div>
+              <div>
+                <label
+                  htmlFor="focus-session-goal"
+                  className="mb-1.5 block text-[13px] font-medium text-[#1D2525]"
+                >
+                  Goal <span className="font-normal text-[#8a8780]">(optional)</span>
+                </label>
+                <select
+                  id="focus-session-goal"
+                  value={sessionGoalId}
+                  onChange={(event) => {
+                    setSessionGoalId(event.target.value);
+                    setSessionError(null);
+                    setSessionNotice(null);
+                  }}
+                  disabled={goalsLoading || goalsError}
+                  className="w-full rounded-lg border border-[#b8b5ae] bg-[#F8F6F1] px-3 py-2.5 text-[14px] text-[#1D2525] outline-none focus:border-[#16759b] focus:ring-2 focus:ring-[#16759b]/15 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <option value="">
+                    {goalsLoading
+                      ? "Loading goals…"
+                      : goalOptions.length
+                        ? "No goal"
+                        : "No goals available"}
+                  </option>
+                  {goalOptions.map((goal) => (
+                    <option key={goal.id} value={goal.id}>
+                      {goal.title}
+                    </option>
+                  ))}
+                </select>
+                {goalsError && (
+                  <div className="mt-1 flex items-center gap-2 text-[12px] text-[#713047]">
+                    <span role="alert">Couldn’t load your goals.</span>
+                    <button
+                      type="button"
+                      onClick={() => setGoalLoadAttempt((attempt) => attempt + 1)}
+                      className="font-semibold underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#16759b]"
+                    >
+                      Try again
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <fieldset className="mt-4">
+              <legend className="mb-2 text-[13px] font-medium text-[#1D2525]">
+                How focused were you? (0–10) <span className="text-[#a03a5e]">Required</span>
+              </legend>
+              <div className="grid grid-cols-6 gap-2 sm:grid-cols-11">
+                {Array.from({ length: 11 }, (_, score) => (
+                  <button
+                    key={score}
+                    type="button"
+                    aria-label={`Focus score ${score} out of 10`}
+                    aria-pressed={sessionFocusScore === score}
+                    onClick={() => {
+                      setSessionFocusScore(score);
+                      setSessionError(null);
+                      setSessionNotice(null);
+                    }}
+                    className={`h-9 rounded-lg border text-[14px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#16759b] ${
+                      sessionFocusScore === score
+                        ? "border-[#16759b] bg-[#16759b] text-white"
+                        : "border-[#b8b5ae] bg-[#F8F6F1] text-[#6b6963] hover:border-[#16759b] hover:bg-[#16759b]/10"
+                    }`}
+                  >
+                    {score}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
+
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[#d1cec7] pt-3">
+              <div aria-live="polite">
+                {sessionError && (
+                  <p role="alert" className="text-[13px] text-[#a03a5e]">
+                    {sessionError}
+                  </p>
+                )}
+                {sessionNotice && (
+                  <p role="status" className="text-[13px] font-medium text-[#16759b]">
+                    {sessionNotice}
+                  </p>
+                )}
+              </div>
+              <button
+                type="submit"
+                disabled={goalsLoading || goalsError || sessionSaving}
+                className="rounded-lg bg-[#16759b] px-4 py-2 text-[14px] font-medium text-white transition-colors hover:bg-[#1b83ad] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#16759b] disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {sessionSaving ? "Saving…" : "Save focus session"}
+              </button>
+            </div>
+          </form>
+        </section>
         <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(280px,0.85fr)]">
           <section className="rounded-xl border border-[#b8b5ae] bg-[#EFECE5] p-4 sm:p-6">
             <div className="mb-4 flex items-center justify-between gap-3">
